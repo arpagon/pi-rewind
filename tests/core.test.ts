@@ -151,6 +151,32 @@ async function runTests() {
     }
   });
 
+  await test("isGitRepo returns false for a bare repository", async () => {
+    const bare = await mkdtemp(join(tmpdir(), "pi-rewind-bare-"));
+    try {
+      await git("init --bare", bare);
+      assertEqual(await isGitRepo(bare), false, "bare repo has no worktree");
+    } finally {
+      await cleanupRepo(bare);
+    }
+  });
+
+  await test("isGitRepo returns false from inside the Git metadata directory", async () => {
+    assertEqual(await isGitRepo(join(repo, ".git")), false, "metadata is outside the worktree");
+  });
+
+  await test("isGitRepo returns true for a linked worktree", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "pi-rewind-linked-"));
+    const linked = join(tmp, "linked");
+    try {
+      await git(`worktree add --detach "${linked}"`, repo);
+      assertEqual(await isGitRepo(linked), true, "linked worktree");
+    } finally {
+      await git(`worktree remove "${linked}"`, repo).catch(() => {});
+      await cleanupRepo(tmp);
+    }
+  });
+
   await test("getRepoRoot returns correct path", async () => {
     const root = await getRepoRoot(repo);
     // Resolve symlinks for macOS /private/tmp
