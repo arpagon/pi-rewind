@@ -136,7 +136,9 @@ function parseArgs(cmd: string): string[] {
 }
 
 export const isGitRepo = (cwd: string) =>
-  git("rev-parse --is-inside-work-tree", cwd).then(() => true).catch(() => false);
+  git("rev-parse --is-inside-work-tree", cwd)
+    .then((output) => output === "true")
+    .catch(() => false);
 
 export const getRepoRoot = (cwd: string) =>
   git("rev-parse --show-toplevel", cwd);
