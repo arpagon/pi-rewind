@@ -44,6 +44,23 @@ git clone git@github.com:arpagon/pi-rewind.git
 pi -e ./pi-rewind/src/index.ts
 ```
 
+## What a file rewind changes
+
+Pick a checkpoint with `/rewind` and select a restore mode. For a file restore,
+Pi takes a safety checkpoint and previews changes to your working files and
+staging area, including new untracked files it plans to remove. If either the
+backup or the preview fails, the restore stops. If you edit or stage files
+while the preview is open, run `/rewind` again to review the new changes.
+
+A restore **does not move HEAD**. If you committed since the checkpoint, those
+commits remain in history and the restored index may show changes relative to
+your latest commit. Use **↩ Undo last rewind** to recover the previous file
+and staging state. Undo history is held in memory, not across Pi restarts.
+
+File checkpoints require a Git working tree. A bare repository and the
+`.git` directory are skipped. Checkpoint commits are unsigned; your Git
+signing settings for normal commits are unchanged.
+
 ## Performance
 
 Tested on repos from 20 files to 182K files (87GB monorepo):
@@ -55,7 +72,7 @@ Tested on repos from 20 files to 182K files (87GB monorepo):
 | Large (5,000 files) | 60ms | 8ms |
 | Real monorepo (182K files, 87GB) | 142ms | 8ms |
 
-- `createCheckpoint` = ~60-142ms constant → direct latency added per turn (imperceptible)
+- These are historical measurements, not a latency guarantee. File restores also recheck the working tree after preview.
 - Pi executes extension handlers with `await` sequentially, so this is the actual overhead
 - Old sessions are auto-pruned on startup (525 stale refs → 0 in real-world test)
 
@@ -67,14 +84,14 @@ Two-layer split: `core.ts` is pure git operations with zero Pi dependency (indep
 
 ```
 src/
-├── core.ts       # 723 LOC — git operations, filtering, safe restore, branch safety, prune
-├── index.ts      # 280 LOC — Pi event hooks, checkpoint scheduling, auto-prune
-├── commands.ts   # 344 LOC — /rewind, Esc+Esc, fork/tree handlers
-├── state.ts      #  74 LOC — shared mutable state
-└── ui.ts         #  33 LOC — footer status indicator
+├── core.ts       # git operations, filtering, restore, branch safety, pruning
+├── index.ts      # Pi event hooks, checkpoint scheduling, auto-prune
+├── commands.ts   # /rewind, Esc+Esc, fork/tree handlers
+├── state.ts      # shared mutable state
+└── ui.ts         # footer status indicator
 tests/
-├── core.test.ts  # 362 LOC — 20 tests passing
-└── bench.ts      # 252 LOC — performance benchmarks
+├── core.test.ts  # disposable Git repositories and restore flows
+└── bench.ts      # performance benchmarks
 ```
 
 ## Development
