@@ -6,7 +6,7 @@
  */
 
 import { spawn } from "child_process";
-import { statSync, readdirSync } from "fs";
+import { lstatSync, statSync, readdirSync } from "fs";
 import { mkdtemp, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -86,12 +86,12 @@ export interface CheckpointData {
  * `cmd` is parsed into args respecting quotes.
  */
 export function git(
-  cmd: string,
+  cmd: string | string[],
   cwd: string,
-  opts: { env?: NodeJS.ProcessEnv; input?: string } = {},
+  opts: { env?: NodeJS.ProcessEnv; input?: string; trimOutput?: boolean } = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    const args = parseArgs(cmd);
+    const args = Array.isArray(cmd) ? cmd : parseArgs(cmd);
     const proc = spawn("git", args, {
       cwd,
       env: opts.env,
@@ -100,11 +100,11 @@ export function git(
 
     let stdout = "";
     let stderr = "";
-    proc.stdout.on("data", (d) => (stdout += d));
+    proc.stdout.setEncoding("utf8").on("data", (d) => (stdout += d));
     proc.stderr.on("data", (d) => (stderr += d));
 
     proc.on("close", (code) => {
-      if (code === 0) resolve(stdout.trim());
+      if (code === 0) resolve(opts.trimOutput === false ? stdout : stdout.trim());
       else reject(new Error(stderr || `git ${args[0]} failed (code ${code})`));
     });
     proc.on("error", reject);
@@ -136,7 +136,9 @@ function parseArgs(cmd: string): string[] {
 }
 
 export const isGitRepo = (cwd: string) =>
-  git("rev-parse --is-inside-work-tree", cwd).then(() => true).catch(() => false);
+  git("rev-parse --is-inside-work-tree", cwd)
+    .then((output) => output === "true")
+    .catch(() => false);
 
 export const getRepoRoot = (cwd: string) =>
   git("rev-parse --show-toplevel", cwd);
@@ -185,7 +187,7 @@ function countFiles(dir: string, max: number): number {
 }
 
 function normalizeGitPath(p: string): string {
-  let n = p.replace(/\\/g, "/");
+  let n = p; // Git already uses / on Windows; a POSIX backslash is literal.
   if (n.startsWith("./")) n = n.slice(2);
   return n.replace(/\/$/, "");
 }
@@ -223,22 +225,17 @@ async function captureStatusSnapshot(root: string): Promise<StatusSnapshot> {
     skippedLargeFiles: [],
   };
 
-  const output = await git("status --porcelain=2 -z --untracked-files=all", root).catch(() => "");
+  const output = await git(
+    ["status", "--porcelain=2", "-z", "--no-renames", "--untracked-files=all"],
+    root,
+    { trimOutput: false },
+  );
   if (!output) return snap;
 
   const entries = output.split("\0").filter(Boolean);
-  let expectRename = false;
-
   for (const entry of entries) {
-    if (expectRename) {
-      const n = normalizeGitPath(entry);
-      if (n) snap.trackedPaths.push(n);
-      expectRename = false;
-      continue;
-    }
-
     const tag = entry[0];
-    if (tag === "?" || tag === "!") {
+    if (tag === "?") {
       const sp = entry.indexOf(" ");
       if (sp === -1) continue;
       const raw = normalizeGitPath(entry.slice(sp + 1));
@@ -253,16 +250,12 @@ async function captureStatusSnapshot(root: string): Promise<StatusSnapshot> {
       const large = st?.isFile() ? st.size > MAX_UNTRACKED_FILE_SIZE : false;
       if (large) snap.skippedLargeFiles.push(raw);
       else snap.untrackedFilesForIndex.push(raw);
-    } else if (tag === "1") {
+    } else if (tag === "1" && entry[3] !== ".") {
+      // Porcelain v2 "1 XY ...": the temporary index already contains X.
       const p = extractField(entry, 8);
       if (p) snap.trackedPaths.push(normalizeGitPath(p));
-    } else if (tag === "2") {
-      const p = extractField(entry, 9);
-      if (p) snap.trackedPaths.push(normalizeGitPath(p));
-      expectRename = true;
     } else if (tag === "u") {
-      const p = extractField(entry, 10);
-      if (p) snap.trackedPaths.push(normalizeGitPath(p));
+      throw new Error("Cannot checkpoint an unmerged index");
     }
   }
   return snap;
@@ -309,7 +302,7 @@ function detectLargeDirs(files: string[], dirs: string[], threshold: number): st
 
 interface FilesToAddResult {
   filtered: string[];
-  allUntracked: string[];
+  preexistingUntrackedFiles: string[];
   skippedLargeFiles: string[];
   skippedLargeDirs: string[];
 }
@@ -334,7 +327,7 @@ async function getFilesToAdd(root: string): Promise<FilesToAddResult> {
 
   return {
     filtered: [...all],
-    allUntracked: status.untrackedFiles,
+    preexistingUntrackedFiles: untrackedForIndex,
     skippedLargeFiles,
     skippedLargeDirs: largeDirs,
   };
@@ -355,6 +348,38 @@ export interface CreateCheckpointOpts {
   description?: string;
 }
 
+/** Capture the index and working files without creating a checkpoint ref. */
+async function captureTrees(root: string) {
+  const indexTreeSha = await git("write-tree", root);
+
+  const tmpDir = await mkdtemp(join(tmpdir(), "pi-rewind-"));
+  const tmpIndex = join(tmpDir, "index");
+
+  try {
+    const tmpEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+
+    const { filtered, preexistingUntrackedFiles, skippedLargeFiles, skippedLargeDirs } =
+      await getFilesToAdd(root);
+
+    // Start from the real index so staged deletions and force-added ignored
+    // files survive without force-adding any untracked, ignored content.
+    await git(["read-tree", indexTreeSha], root, { env: tmpEnv });
+
+    // Add files in batches of 100
+    const BATCH = 100;
+    for (let i = 0; i < filtered.length; i += BATCH) {
+      const batch = filtered.slice(i, i + BATCH);
+      await git(["--literal-pathspecs", "add", "--all", "--", ...batch], root, { env: tmpEnv });
+    }
+
+    const worktreeTreeSha = await git("write-tree", root, { env: tmpEnv });
+
+    return { indexTreeSha, worktreeTreeSha, preexistingUntrackedFiles, skippedLargeFiles, skippedLargeDirs };
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 /**
  * Snapshot HEAD + index + worktree into a git ref.
  * Returns full checkpoint metadata.
@@ -366,163 +391,158 @@ export async function createCheckpoint(opts: CreateCheckpointOpts): Promise<Chec
 
   const headSha = await git("rev-parse HEAD", root).catch(() => ZEROS);
   const branch = await git("rev-parse --abbrev-ref HEAD", root).catch(() => "unknown");
-  const indexTreeSha = await git("write-tree", root);
+  const { indexTreeSha, worktreeTreeSha, preexistingUntrackedFiles, skippedLargeFiles, skippedLargeDirs } =
+    await captureTrees(root);
 
-  const tmpDir = await mkdtemp(join(tmpdir(), "pi-rewind-"));
-  const tmpIndex = join(tmpDir, "index");
+  // Build commit message with all metadata
+  const msg = [
+    `pi-rewind:${id}`,
+    `sessionId ${sessionId}`,
+    `trigger ${trigger}`,
+    `turn ${turnIndex}`,
+    toolName ? `toolName ${toolName}` : null,
+    description ? `description ${description.replace(/[\r\n]+/g, " ")}` : null,
+    `branch ${branch}`,
+    `head ${headSha}`,
+    `index-tree ${indexTreeSha}`,
+    `worktree-tree ${worktreeTreeSha}`,
+    `created ${iso}`,
+    `untracked ${JSON.stringify(preexistingUntrackedFiles)}`,
+    `largeFiles ${JSON.stringify(skippedLargeFiles)}`,
+    `largeDirs ${JSON.stringify(skippedLargeDirs)}`,
+  ].filter(Boolean).join("\n");
 
-  try {
-    const tmpEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+  const commitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "pi-rewind",
+    GIT_AUTHOR_EMAIL: "rewind@pi",
+    GIT_AUTHOR_DATE: iso,
+    GIT_COMMITTER_NAME: "pi-rewind",
+    GIT_COMMITTER_EMAIL: "rewind@pi",
+    GIT_COMMITTER_DATE: iso,
+  };
 
-    const { filtered, allUntracked, skippedLargeFiles, skippedLargeDirs } =
-      await getFilesToAdd(root);
-
-    const largeDirsSet = new Set(skippedLargeDirs);
-    const largeFilesSet = new Set(skippedLargeFiles);
-    const preexistingUntrackedFiles = allUntracked.filter((f) => {
-      if (shouldIgnoreForSnapshot(f)) return false;
-      if (largeFilesSet.has(f)) return false;
-      if (isPathWithinAny(f, largeDirsSet)) return false;
-      return true;
-    });
-
-    // Seed temp index from HEAD
-    if (headSha !== ZEROS) {
-      await git(`read-tree ${headSha}`, root, { env: tmpEnv });
-    }
-
-    // Add files in batches of 100
-    const BATCH = 100;
-    for (let i = 0; i < filtered.length; i += BATCH) {
-      const batch = filtered.slice(i, i + BATCH);
-      const paths = batch.map((f) => `"${f}"`).join(" ");
-      await git(`add --all -- ${paths}`, root, { env: tmpEnv });
-    }
-
-    const worktreeTreeSha = await git("write-tree", root, { env: tmpEnv });
-
-    // Build commit message with all metadata
-    const msg = [
-      `pi-rewind:${id}`,
-      `sessionId ${sessionId}`,
-      `trigger ${trigger}`,
-      `turn ${turnIndex}`,
-      toolName ? `toolName ${toolName}` : null,
-      description ? `description ${description}` : null,
-      `branch ${branch}`,
-      `head ${headSha}`,
-      `index-tree ${indexTreeSha}`,
-      `worktree-tree ${worktreeTreeSha}`,
-      `created ${iso}`,
-      `untracked ${JSON.stringify(preexistingUntrackedFiles)}`,
-      `largeFiles ${JSON.stringify(skippedLargeFiles)}`,
-      `largeDirs ${JSON.stringify(skippedLargeDirs)}`,
-    ].filter(Boolean).join("\n");
-
-    const commitEnv = {
-      ...process.env,
-      GIT_AUTHOR_NAME: "pi-rewind",
-      GIT_AUTHOR_EMAIL: "rewind@pi",
-      GIT_AUTHOR_DATE: iso,
-      GIT_COMMITTER_NAME: "pi-rewind",
-      GIT_COMMITTER_EMAIL: "rewind@pi",
-      GIT_COMMITTER_DATE: iso,
-    };
-
-    const commitSha = await git(`commit-tree ${worktreeTreeSha}`, root, {
-      input: msg,
-      env: commitEnv,
-    });
-
-    await git(`update-ref ${REF_BASE}/${id} ${commitSha}`, root);
-
-    return {
-      id,
-      sessionId,
-      trigger,
-      turnIndex,
-      toolName,
-      description,
-      branch,
-      headSha,
-      indexTreeSha,
-      worktreeTreeSha,
-      timestamp,
-      preexistingUntrackedFiles,
-      skippedLargeFiles: skippedLargeFiles.length > 0 ? skippedLargeFiles : undefined,
-      skippedLargeDirs: skippedLargeDirs.length > 0 ? skippedLargeDirs : undefined,
-    };
-  } finally {
-    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
-/**
- * Restore worktree + index to a checkpoint's state.
- * Safely preserves pre-existing untracked files and skipped large items.
- */
-export async function restoreCheckpoint(root: string, cp: CheckpointData): Promise<void> {
-  // Safety: verify we're on the same branch as when the checkpoint was created
-  if (cp.branch) {
-    const currentBranch = await git("rev-parse --abbrev-ref HEAD", root).catch(() => "unknown");
-    if (currentBranch !== cp.branch) {
-      throw new Error(
-        `Branch mismatch: checkpoint was created on "${cp.branch}" but you are on "${currentBranch}". ` +
-        `Switch to "${cp.branch}" first, or this restore could corrupt your worktree.`
-      );
-    }
-  }
-  // 1. Reset HEAD
-  if (cp.headSha !== ZEROS) {
-    await git(`reset --hard ${cp.headSha}`, root);
-  }
-
-  // 2. Restore worktree from snapshot tree
-  await git(`read-tree --reset -u ${cp.worktreeTreeSha}`, root);
-
-  // 3. Safe-clean new untracked files only
-  await safeClean(
-    root,
-    cp.preexistingUntrackedFiles || [],
-    cp.skippedLargeFiles || [],
-    cp.skippedLargeDirs || [],
-  );
-
-  // 4. Restore staged state without touching files
-  await git(`read-tree --reset ${cp.indexTreeSha}`, root);
-}
-
-async function safeClean(
-  root: string,
-  preexisting: string[],
-  skippedFiles: string[],
-  skippedDirs: string[],
-): Promise<void> {
-  const output = await git("ls-files --others --exclude-standard", root).catch(() => "");
-  if (!output) return;
-  const current = output.split("\n").filter(Boolean);
-  if (current.length === 0) return;
-
-  const preSet = new Set(preexisting);
-  const sfSet = new Set(skippedFiles);
-  const sdSet = new Set(skippedDirs);
-
-  const toRemove = current.filter((f) => {
-    if (preSet.has(f)) return false;
-    if (shouldIgnoreForSnapshot(f)) return false;
-    if (sfSet.has(f)) return false;
-    if (isPathWithinAny(f, sdSet)) return false;
-    return true;
+  const commitSha = await git(`commit-tree --no-gpg-sign ${worktreeTreeSha}`, root, {
+    input: msg,
+    env: commitEnv,
   });
 
-  if (toRemove.length === 0) return;
+  await git(`update-ref ${REF_BASE}/${id} ${commitSha}`, root);
 
-  const BATCH = 100;
-  for (let i = 0; i < toRemove.length; i += BATCH) {
-    const batch = toRemove.slice(i, i + BATCH);
-    const paths = batch.map((f) => `"${f}"`).join(" ");
-    await git(`clean -f -- ${paths}`, root).catch(() => {});
+  return {
+    id,
+    sessionId,
+    trigger,
+    turnIndex,
+    toolName,
+    description,
+    branch,
+    headSha,
+    indexTreeSha,
+    worktreeTreeSha,
+    timestamp,
+    preexistingUntrackedFiles,
+    skippedLargeFiles: skippedLargeFiles.length > 0 ? skippedLargeFiles : undefined,
+    skippedLargeDirs: skippedLargeDirs.length > 0 ? skippedLargeDirs : undefined,
+  };
+}
+
+async function changedPaths(root: string, from: string, to: string, filter: "A" | "D") {
+  const paths = await git([
+    "diff-tree", "-r", "-z", "--no-renames", "--name-only", `--diff-filter=${filter}`, from, to,
+  ], root, { trimOutput: false });
+  return new Set(paths.split("\0").filter(Boolean));
+}
+
+/** read-tree --reset can overwrite untracked files even when Git ignores them. */
+function checkNewPath(root: string, path: string): void {
+  const parts = path.split("/");
+  const destination = join(root, path);
+  let full = root;
+  for (const part of parts) {
+    full = join(full, part);
+    const stat = lstatSync(full, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isDirectory() || full === destination) {
+      throw new Error(`Cannot restore "${path}": an existing path would be overwritten. Move it aside first.`);
+    }
   }
+}
+
+/** Restore working files and the index, never the branch tip. */
+export async function restoreCheckpoint(
+  root: string,
+  cp: CheckpointData,
+  expected?: CheckpointData,
+): Promise<void> {
+  const currentBranch = await git("rev-parse --abbrev-ref HEAD", root).catch(() => "unknown");
+  if (cp.branch && currentBranch !== cp.branch) {
+    throw new Error(`Branch mismatch: checkpoint is on "${cp.branch}", current branch is "${currentBranch}".`);
+  }
+
+  // Confirmation can be open for minutes. Never clean files or discard edits
+  // made after the safety snapshot was taken.
+  const current = await captureTrees(root);
+  if (expected && (current.worktreeTreeSha !== expected.worktreeTreeSha ||
+                   current.indexTreeSha !== expected.indexTreeSha)) {
+    throw new Error("Files or staging changed during preview. Run rewind again.");
+  }
+  const [added, removed] = await Promise.all([
+    changedPaths(root, current.worktreeTreeSha, cp.worktreeTreeSha, "A"),
+    untrackedRemovals(root, cp, current),
+    git(["cat-file", "-e", cp.indexTreeSha + "^{tree}"], root),
+  ]);
+  for (const path of added) checkNewPath(root, path);
+
+  await git(["read-tree", "--reset", "-u", cp.worktreeTreeSha], root);
+  // Only delete paths backed up by the safety snapshot, never a fresh scan.
+  for (let i = 0; i < removed.length; i += 100) {
+    await git(["--literal-pathspecs", "clean", "-f", "--", ...removed.slice(i, i + 100)], root);
+  }
+  await git(["read-tree", "--reset", cp.indexTreeSha], root);
+}
+
+export interface RestorePreview {
+  worktreeDiff: string;
+  indexDiff: string;
+  untrackedFilesToRemove: string[];
+}
+
+/** Compare the selected checkpoint with the exact safety snapshot to be restored over. */
+export async function buildRestorePreview(
+  root: string,
+  target: CheckpointData,
+  current: CheckpointData,
+): Promise<RestorePreview> {
+  const [worktreeDiff, indexDiff, untrackedFilesToRemove] = await Promise.all([
+    git(["diff-tree", "--stat", "--no-commit-id", current.worktreeTreeSha, target.worktreeTreeSha], root),
+    git(["diff-tree", "--stat", "--no-commit-id", current.indexTreeSha, target.indexTreeSha], root),
+    untrackedRemovals(root, target, current),
+  ]);
+  return { worktreeDiff, indexDiff, untrackedFilesToRemove };
+}
+
+async function untrackedRemovals(
+  root: string,
+  target: CheckpointData,
+  current: Pick<CheckpointData, "worktreeTreeSha" | "preexistingUntrackedFiles" | "skippedLargeFiles" | "skippedLargeDirs">,
+) {
+  const deleted = await changedPaths(root, current.worktreeTreeSha, target.worktreeTreeSha, "D");
+  const protectedFiles = new Set([
+    ...(target.skippedLargeFiles || []),
+    ...(current.skippedLargeFiles || []),
+  ]);
+  const protectedDirs = new Set([
+    ...(target.skippedLargeDirs || []),
+    ...(current.skippedLargeDirs || []),
+  ]);
+  return (current.preexistingUntrackedFiles || []).filter((path) => {
+    if (!deleted.has(path)) return false;
+    if (shouldIgnoreForSnapshot(path)) return false;
+    if (protectedFiles.has(path)) return false;
+    if (isPathWithinAny(path, protectedDirs)) return false;
+    return true;
+  });
 }
 
 // ============================================================================
