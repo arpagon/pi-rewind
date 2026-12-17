@@ -71,7 +71,8 @@ function formatRestorePreview(preview: RestorePreview): string {
     );
   }
 
-  return sections.join("\n\n").slice(0, 4000);
+  const text = sections.join("\n\n");
+  return text.length > 4000 ? text.slice(0, 4000) + "\n… (preview truncated)" : text;
 }
 
 // ============================================================================
@@ -117,10 +118,7 @@ async function runRewindFlow(
 
   // Handle undo
   if (choice === "↩ Undo last rewind" && undoRef) {
-    const undoIndex = state.redoStack.length - 1;
-    const restored = await performRestore(state, ctx, undoRef, "files");
-    if (!restored) return;
-    state.redoStack.splice(undoIndex, 1);
+    if (!await performRestore(state, ctx, undoRef, "undo")) return;
     ctx.ui.notify("Undo successful — files restored to before last rewind", "info");
     return;
   }
@@ -196,7 +194,7 @@ export async function performRestore(
   state: RewindState,
   ctx: { ui: RestoreUI },
   target: CheckpointData,
-  _mode: "files",
+  mode: "files" | "undo",
   dependencies: RestoreDependencies = DEFAULT_RESTORE_DEPENDENCIES,
 ): Promise<boolean> {
   if (!state.repoRoot || !state.sessionId) return false;
@@ -242,13 +240,13 @@ export async function performRestore(
     }
   }
 
-  // Restore files
-  state.redoStack.push(beforeCp);
   try {
-    await dependencies.restoreCheckpoint(state.repoRoot, target, {
-      skippedLargeFiles: beforeCp.skippedLargeFiles,
-      skippedLargeDirs: beforeCp.skippedLargeDirs,
-    });
+    await dependencies.restoreCheckpoint(state.repoRoot, target, beforeCp);
+    // Only consume a successful undo. Pushing again would toggle between
+    // the last two states instead of reaching older ones.
+    if (mode === "undo") state.redoStack.pop();
+    else state.redoStack.push(beforeCp);
+    state.lastWorktreeTree = target.worktreeTreeSha;
     return true;
   } catch (err) {
     ctx.ui.notify(`Restore failed: ${err instanceof Error ? err.message : err}`, "error");
@@ -275,10 +273,6 @@ export async function handleForkRestore(
   const sorted = [...state.checkpoints.values()].sort((a, b) => b.timestamp - a.timestamp);
   const target = sorted.find((cp) => cp.timestamp <= targetTs) ?? sorted[sorted.length - 1];
 
-  if (!target && state.resumeCheckpoint) {
-    // Use resume checkpoint as fallback
-  }
-
   const cp = target || state.resumeCheckpoint;
 
   const options: string[] = ["Conversation only (keep files)"];
@@ -297,11 +291,8 @@ export async function handleForkRestore(
   if (choice === "Conversation only (keep files)") return undefined;
 
   if (choice === "↩ Undo last rewind" && state.redoStack.length > 0) {
-    const undoIndex = state.redoStack.length - 1;
-    const undoCp = state.redoStack[undoIndex];
-    const restored = await performRestore(state, ctx, undoCp, "files");
-    if (!restored) return { cancel: true };
-    state.redoStack.splice(undoIndex, 1);
+    const undoCp = state.redoStack[state.redoStack.length - 1];
+    if (!await performRestore(state, ctx, undoCp, "undo")) return { cancel: true };
     ctx.ui.notify("Files restored to before last rewind", "info");
     return { cancel: true };
   }
@@ -347,11 +338,8 @@ export async function handleTreeRestore(
   if (choice === "Keep current files") return undefined;
 
   if (choice === "↩ Undo last rewind" && state.redoStack.length > 0) {
-    const undoIndex = state.redoStack.length - 1;
-    const undoCp = state.redoStack[undoIndex];
-    const restored = await performRestore(state, ctx, undoCp, "files");
-    if (!restored) return { cancel: true };
-    state.redoStack.splice(undoIndex, 1);
+    const undoCp = state.redoStack[state.redoStack.length - 1];
+    if (!await performRestore(state, ctx, undoCp, "undo")) return { cancel: true };
     ctx.ui.notify("Files restored to before last rewind", "info");
     return { cancel: true };
   }

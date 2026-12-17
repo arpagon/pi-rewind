@@ -349,10 +349,7 @@ async function runTests() {
       const current = await createCheckpoint(makeOpts(largeRepo, { id: "cp-with-large" }));
       assert(current.skippedLargeFiles?.includes("large.bin") === true, "large file was skipped");
 
-      await restoreCheckpoint(largeRepo, target, {
-        skippedLargeFiles: current.skippedLargeFiles,
-        skippedLargeDirs: current.skippedLargeDirs,
-      });
+      await restoreCheckpoint(largeRepo, target, current);
 
       assertEqual((await stat(largePath)).size, 10 * 1024 * 1024 + 1, "large file remains intact");
     } finally {
@@ -514,6 +511,137 @@ async function runTests() {
     assert(confirmationMessage.includes("README.md"), "confirmation includes the worktree diff");
     assert(confirmationMessage.includes("new file.txt"), "confirmation includes removed files");
     assertEqual(state.redoStack.length, 0, "cancelled restore does not add undo history");
+  });
+
+  await test("checkpoint commits stay unsigned when signing is enabled", async () => {
+    const dir = await createTempRepo();
+    try {
+      await git("config commit.gpgSign true", dir);
+      await git("config gpg.program missing-test-signer", dir);
+      const cp = await createCheckpoint(makeOpts(dir));
+      const commit = await git(`cat-file commit refs/pi-checkpoints/${cp.id}`, dir);
+      assert(!commit.includes("\ngpgsig "), "no signature");
+      assertEqual(await git("config commit.gpgSign", dir), "true", "user setting unchanged");
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
+  await test("snapshot respects gitignore, including staged exceptions and deletions", async () => {
+    const dir = await createTempRepo();
+    try {
+      await mkdir(join(dir, ".tmp.driveupload"));
+      await writeFile(join(dir, ".gitignore"), ".tmp.driveupload/\n");
+      await writeFile(join(dir, ".tmp.driveupload", "private"), "ignored");
+      await writeFile(join(dir, ".tmp.driveupload", "tracked"), "tracked");
+      await git("add -f .tmp.driveupload/tracked", dir);
+      await git("rm README.md", dir);
+      const cp = await createCheckpoint(makeOpts(dir));
+      const paths = await git(`ls-tree -r --name-only ${cp.worktreeTreeSha}`, dir);
+      assertEqual(paths, ".gitignore\n.tmp.driveupload/tracked", "only expected files captured");
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
+  await test("preview shows the restore direction, not differences from HEAD", async () => {
+    const dir = await createTempRepo();
+    try {
+      await writeFile(join(dir, "README.md"), "keep this unstaged edit\n");
+      const target = await createCheckpoint(makeOpts(dir));
+      await writeFile(join(dir, "later.txt"), "new\n");
+      const current = await createCheckpoint(makeOpts(dir));
+      const preview = await buildRestorePreview(dir, target, current);
+      assert(!preview.worktreeDiff.includes("README.md"), "unchanged edits omitted");
+      assert(preview.worktreeDiff.includes("1 deletion"), "rewind removes the new file");
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
+  await test("edits during confirmation cancel restore and keep the undo stack intact", async () => {
+    const dir = await createTempRepo();
+    try {
+      const target = await createCheckpoint(makeOpts(dir));
+      await writeFile(join(dir, "README.md"), "before preview");
+      const state = { ...createInitialState(), repoRoot: dir, sessionId: "race" };
+      const restored = await performRestore(state, { ui: {
+        notify: () => {},
+        confirm: async () => {
+          await writeFile(join(dir, "README.md"), "edited while confirming");
+          await writeFile(join(dir, "new.txt"), "not in preview");
+          return true;
+        },
+      } }, target, "files");
+      assertEqual(restored, false, "stale preview refused");
+      assertEqual(state.redoStack.length, 0, "undo history unchanged");
+      assertEqual(await readFile(join(dir, "README.md"), "utf8"), "edited while confirming", "edit kept");
+      assertEqual(await readFile(join(dir, "new.txt"), "utf8"), "not in preview", "new file kept");
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
+  await test("restore refuses to overwrite an ignored file at a checkpoint path", async () => {
+    const dir = await createTempRepo();
+    try {
+      await writeFile(join(dir, "local.txt"), "old");
+      const target = await createCheckpoint(makeOpts(dir));
+      await writeFile(join(dir, ".gitignore"), "local.txt\n");
+      await writeFile(join(dir, "local.txt"), "not backed up");
+      const refused = await restoreCheckpoint(dir, target).then(() => false, () => true);
+      assert(refused, "unsafe restore refused");
+      assertEqual(await readFile(join(dir, "local.txt"), "utf8"), "not backed up", "ignored file preserved");
+      assertEqual(await readFile(join(dir, ".gitignore"), "utf8"), "local.txt\n", "no partial change");
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
+  await test("undo walks multiple rewinds and does not consume a cancelled step", async () => {
+    const dir = await createTempRepo();
+    try {
+      const path = join(dir, "README.md");
+      const first = await createCheckpoint(makeOpts(dir));
+      await writeFile(path, "second");
+      const second = await createCheckpoint(makeOpts(dir));
+      await writeFile(path, "third");
+
+      const state = { ...createInitialState(), repoRoot: dir, sessionId: "undo" };
+      const ctx = { ui: { notify: () => {}, confirm: async () => true } };
+      assert(await performRestore(state, ctx, second, "files"), "rewind to second");
+      assert(await performRestore(state, ctx, first, "files"), "rewind to first");
+      const undo = () => performRestore(state, ctx, state.redoStack[state.redoStack.length - 1], "undo");
+      ctx.ui.confirm = async () => false;
+      assert(!await undo(), "cancelled");
+      assertEqual(state.redoStack.length, 2, "both entries retained");
+      ctx.ui.confirm = async () => true;
+      assert(await undo(), "first undo");
+      assertEqual(await readFile(path, "utf8"), "second", "second restored");
+      assert(await undo(), "second undo");
+      assertEqual(await readFile(path, "utf8"), "third", "third restored");
+      assertEqual(state.redoStack.length, 0, "undo complete");
+    } finally {
+      await cleanupRepo(dir);
+    }
+  });
+
+  await test("literal pathspecs keep unrelated skipped files out of snapshot and cleanup", async () => {
+    const dir = await createTempRepo();
+    try {
+      const target = await createCheckpoint(makeOpts(dir));
+      const literal = "[ab].txt";
+      await writeFile(join(dir, literal), "literal");
+      await writeFile(join(dir, "a.txt"), Buffer.alloc(10 * 1024 * 1024 + 1));
+      const current = await createCheckpoint(makeOpts(dir));
+      const paths = await git(`ls-tree -r --name-only ${current.worktreeTreeSha}`, dir);
+      assert(paths.includes(literal) && !paths.includes("a.txt"), "only the literal path was added");
+      await restoreCheckpoint(dir, target, current);
+      assertEqual((await stat(join(dir, "a.txt"))).size, 10 * 1024 * 1024 + 1, "skipped file intact");
+      assert(!await stat(join(dir, literal)).catch(() => undefined), "literal path cleaned");
+    } finally {
+      await cleanupRepo(dir);
+    }
   });
 
   await test("snapshot ignores node_modules", async () => {
