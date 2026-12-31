@@ -21,6 +21,10 @@ import {
   loadAllCheckpoints,
   deleteCheckpoint,
   pruneCheckpoints,
+  pruneOldSessions,
+  resolveOldSessionMaxAgeMs,
+  DEFAULT_OLD_SESSION_MAX_AGE_MS,
+  OLD_SESSION_MAX_AGE_ENV,
   findClosestCheckpoint,
   shouldIgnoreForSnapshot,
   sanitizeForRef,
@@ -690,6 +694,117 @@ async function runTests() {
 
     const remaining = await loadAllCheckpoints(repo, "prune-session");
     assertEqual(remaining.length, 3, "3 remaining");
+  });
+
+  await test("pruneOldSessions keeps recent sessions across worktrees and prunes stale ones", async () => {
+    const pruneRepo = await createTempRepo();
+    const linkedTmp = await mkdtemp(join(tmpdir(), "pi-rewind-prune-linked-"));
+    const linked = join(linkedTmp, "linked");
+    try {
+      await git(`worktree add --detach "${linked}"`, pruneRepo);
+      const currentSid = "22222222-2222-4222-8222-222222222222";
+      const liveSid = "11111111-1111-4111-8111-111111111111";
+      const staleSid = "33333333-3333-4333-8333-333333333333";
+      const now = Date.now();
+      const liveRef = `resume-${liveSid}-${now - 1000}`;
+      const staleRef = `turn-${staleSid}-1-${now - 25 * 60 * 60 * 1000}`;
+      const currentRef = `resume-${currentSid}-${now - 25 * 60 * 60 * 1000}`;
+
+      await git(`update-ref refs/pi-checkpoints/${liveRef} HEAD`, linked);
+      await git(`update-ref refs/pi-checkpoints/${staleRef} HEAD`, pruneRepo);
+      await git(`update-ref refs/pi-checkpoints/${currentRef} HEAD`, pruneRepo);
+
+      const pruned = await pruneOldSessions(pruneRepo, currentSid, 0, DEFAULT_OLD_SESSION_MAX_AGE_MS);
+      assertEqual(pruned, 1, "pruned stale session");
+      const remaining = await listCheckpointRefs(pruneRepo);
+      assert(remaining.includes(liveRef), "recent session in linked worktree kept");
+      assert(remaining.includes(currentRef), "current session kept");
+      assert(!remaining.includes(staleRef), "stale session pruned");
+      const linkedRemaining = await listCheckpointRefs(linked);
+      assert(linkedRemaining.includes(liveRef), "recent session visible from linked worktree");
+    } finally {
+      await git(`worktree remove "${linked}"`, pruneRepo).catch(() => {});
+      await cleanupRepo(linkedTmp);
+      await cleanupRepo(pruneRepo);
+    }
+  });
+
+  await test("pruneOldSessions sorts refs by trailing timestamp", async () => {
+    const pruneRepo = await createTempRepo();
+    try {
+      const currentSid = "22222222-2222-4222-8222-222222222222";
+      const oldSid = "55555555-5555-4555-8555-555555555555";
+      const base = Date.now() - 10 * 60 * 60 * 1000;
+      const oldest = `resume-${oldSid}-${base}`;
+      const olderTurn = `turn-${oldSid}-9-${base + 1000}`;
+      const newerTurn = `turn-${oldSid}-10-${base + 2000}`;
+      const newest = `before-restore-${oldSid}-${base + 3000}`;
+
+      for (const ref of [oldest, olderTurn, newerTurn, newest]) {
+        await git(`update-ref refs/pi-checkpoints/${ref} HEAD`, pruneRepo);
+      }
+
+      const pruned = await pruneOldSessions(pruneRepo, currentSid, 2, 0);
+      assertEqual(pruned, 2, "pruned two oldest refs");
+      const remaining = await listCheckpointRefs(pruneRepo);
+      assert(!remaining.includes(oldest), "oldest resume ref pruned");
+      assert(!remaining.includes(olderTurn), "older turn 9 ref pruned");
+      assert(remaining.includes(newerTurn), "newer turn 10 ref kept");
+      assert(remaining.includes(newest), "newest before-restore ref kept");
+    } finally {
+      await cleanupRepo(pruneRepo);
+    }
+  });
+
+  await test("pruneOldSessions honors the configured max age", async () => {
+    const pruneRepo = await createTempRepo();
+    try {
+      const currentSid = "22222222-2222-4222-8222-222222222222";
+      const oldSid = "66666666-6666-4666-8666-666666666666";
+      const ref = `turn-${oldSid}-1-${Date.now() - 60_000}`;
+      await git(`update-ref refs/pi-checkpoints/${ref} HEAD`, pruneRepo);
+
+      const pruned = await pruneOldSessions(pruneRepo, currentSid, 0, 30_000);
+      assertEqual(pruned, 1, "pruned beyond custom age");
+      assert(!(await listCheckpointRefs(pruneRepo)).includes(ref), "ref removed");
+    } finally {
+      await cleanupRepo(pruneRepo);
+    }
+  });
+
+  await test("pruneOldSessions reads PI_REWIND_OLD_SESSION_MAX_AGE_MS", async () => {
+    const pruneRepo = await createTempRepo();
+    const previous = process.env[OLD_SESSION_MAX_AGE_ENV];
+    try {
+      const currentSid = "22222222-2222-4222-8222-222222222222";
+      const oldSid = "77777777-7777-4777-8777-777777777777";
+      const ref = `resume-${oldSid}-${Date.now() - 1000}`;
+      await git(`update-ref refs/pi-checkpoints/${ref} HEAD`, pruneRepo);
+
+      process.env[OLD_SESSION_MAX_AGE_ENV] = "0";
+      const pruned = await pruneOldSessions(pruneRepo, currentSid);
+      assertEqual(pruned, 1, "env override prunes recent session");
+    } finally {
+      if (previous === undefined) delete process.env[OLD_SESSION_MAX_AGE_ENV];
+      else process.env[OLD_SESSION_MAX_AGE_ENV] = previous;
+      await cleanupRepo(pruneRepo);
+    }
+  });
+
+  await test("resolveOldSessionMaxAgeMs validates the environment override", async () => {
+    assertEqual(resolveOldSessionMaxAgeMs({}), DEFAULT_OLD_SESSION_MAX_AGE_MS, "default");
+    assertEqual(resolveOldSessionMaxAgeMs({ [OLD_SESSION_MAX_AGE_ENV]: "60000" }), 60000, "env override");
+    assertEqual(resolveOldSessionMaxAgeMs({ [OLD_SESSION_MAX_AGE_ENV]: "0" }), 0, "zero allowed");
+    assertEqual(
+      resolveOldSessionMaxAgeMs({ [OLD_SESSION_MAX_AGE_ENV]: "nope" }),
+      DEFAULT_OLD_SESSION_MAX_AGE_MS,
+      "invalid falls back",
+    );
+    assertEqual(
+      resolveOldSessionMaxAgeMs({ [OLD_SESSION_MAX_AGE_ENV]: "-1" }),
+      DEFAULT_OLD_SESSION_MAX_AGE_MS,
+      "negative falls back",
+    );
   });
 
   // ------ findClosestCheckpoint ------

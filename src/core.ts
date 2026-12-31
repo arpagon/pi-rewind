@@ -27,6 +27,12 @@ export const MAX_UNTRACKED_DIR_FILES = 200;
 /** Default max checkpoints before auto-pruning */
 export const DEFAULT_MAX_CHECKPOINTS = 50;
 
+/** Default age before checkpoints from other sessions are pruned (24 hours) */
+export const DEFAULT_OLD_SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** Environment variable overriding the old-session prune age in milliseconds */
+export const OLD_SESSION_MAX_AGE_ENV = "PI_REWIND_OLD_SESSION_MAX_AGE_MS";
+
 /** Directories to exclude from snapshots (matched against any path component) */
 export const IGNORED_DIR_NAMES = new Set([
   "node_modules",
@@ -648,15 +654,31 @@ export async function pruneCheckpoints(
   return toDelete.length;
 }
 
+/** Resolve the configured old-session prune age, falling back to 24 hours */
+export function resolveOldSessionMaxAgeMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[OLD_SESSION_MAX_AGE_ENV]?.trim();
+  if (!raw) return DEFAULT_OLD_SESSION_MAX_AGE_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_OLD_SESSION_MAX_AGE_MS;
+}
+
+function refTimestamp(ref: string): number {
+  const match = /-(\d+)$/.exec(ref);
+  return match ? Number(match[1]) : 0;
+}
+
 /**
- * Prune checkpoints from all sessions except the current one.
- * Keeps only the most recent `keepPerOldSession` checkpoints per old session.
+ * Prune checkpoints from sessions other than the current one.
+ * Sessions whose newest checkpoint is newer than `maxAgeMs` are left alone so
+ * checkpoints of live sessions in other worktrees survive. Older sessions keep
+ * only the most recent `keepPerOldSession` checkpoints.
  * Returns total number of deleted checkpoints.
  */
 export async function pruneOldSessions(
   root: string,
   currentSessionId: string,
   keepPerOldSession: number = 0,
+  maxAgeMs: number = resolveOldSessionMaxAgeMs(),
 ): Promise<number> {
   const refs = await listCheckpointRefs(root);
   let deleted = 0;
@@ -685,8 +707,13 @@ export async function pruneOldSessions(
   }
 
   for (const [_sid, sessionRefs] of bySession) {
-    // Sort by ref name (contains timestamp at end) — oldest first
-    sessionRefs.sort();
+    // Sort by the trailing timestamp — oldest first
+    sessionRefs.sort((a, b) => refTimestamp(a) - refTimestamp(b));
+
+    // Keep sessions with recent checkpoints — they may be live in another worktree
+    const newest = refTimestamp(sessionRefs[sessionRefs.length - 1]);
+    if (maxAgeMs > 0 && Date.now() - newest < maxAgeMs) continue;
+
     const toDelete = keepPerOldSession > 0
       ? sessionRefs.slice(0, Math.max(0, sessionRefs.length - keepPerOldSession))
       : sessionRefs;

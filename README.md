@@ -24,7 +24,7 @@ Every major coding agent now has rewind/undo: Claude Code (`/rewind`), Gemini CL
 - [x] Smart filtering — excludes 13 dir patterns, files >10MiB, dirs >200 files
 - [x] Git-based checkpoints stored as refs (survives restarts)
 - [x] Footer status indicator (`◆ X checkpoints`)
-- [x] Auto-prune old sessions — deletes checkpoints from previous sessions on startup
+- [x] Auto-prune stale sessions — deletes checkpoints from sessions inactive for over 24 hours on startup
 - [x] Auto-prune per session — 50 max checkpoints per session
 - [x] Resume checkpoint on session start
 - [x] Fork/tree integration — restore prompts on `/fork` and `/tree` navigation
@@ -43,6 +43,14 @@ pi install github.com/arpagon/pi-rewind
 git clone git@github.com:arpagon/pi-rewind.git
 pi -e ./pi-rewind/src/index.ts
 ```
+
+## Configuration
+
+Checkpoints from other sessions are pruned on startup once their newest
+checkpoint is older than 24 hours. Sessions with newer checkpoints are left
+alone, including live sessions in other worktrees of the same repository.
+Set `PI_REWIND_OLD_SESSION_MAX_AGE_MS` to change the cutoff in milliseconds
+(`0` prunes all other sessions immediately).
 
 ## What a file rewind changes
 
